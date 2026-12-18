@@ -1,12 +1,15 @@
 import 'package:flutter/material.dart';
 
 import '../models/sensor_models.dart';
+import '../services/live_sensor_stream.dart';
+import '../widgets/status_indicator_bar.dart';
 import '../widgets/time_series_chart.dart';
 
 /// Detay ekranındaki zaman aralığı filtresi seçenekleri.
 enum TimeRangeFilter {
-  last6Hours('Son 6 Saat', Duration(hours: 6)),
-  last12Hours('Son 12 Saat', Duration(hours: 12)),
+  live60Seconds('Canlı (60 sn)', Duration(seconds: 60)),
+  last6Hours('6 Saat', Duration(hours: 6)),
+  last12Hours('12 Saat', Duration(hours: 12)),
   all('Tümü', null);
 
   const TimeRangeFilter(this.label, this.duration);
@@ -15,37 +18,42 @@ enum TimeRangeFilter {
 
   /// `null` ise zaman sınırı uygulanmadan tüm geçmiş noktalar gösterilir.
   final Duration? duration;
+
+  bool get isLive => this == TimeRangeFilter.live60Seconds;
 }
 
-/// Seçilen kuyunun su seviyesi ve pompa motor akımı zaman serilerini
-/// ayrı kartlarda, interaktif grafikler ve Min/Ort/Max istatistikleriyle gösterir.
+/// Seçilen kuyunun canlı (60 sn kayan) veya geçmiş zaman serilerini,
+/// 3 kademeli durum göstergesini (`Normal / Uyarı / Kritik`) ve eşik çizgilerini
+/// `StreamBuilder` ile gerçek zamanlı gösteren detay ekranı.
 class DeviceDetailScreen extends StatefulWidget {
   const DeviceDetailScreen({
     super.key,
-    required this.device,
+    required this.deviceId,
+    required this.liveService,
   });
 
-  final WellDevice device;
+  final String deviceId;
+  final LiveSensorStreamService liveService;
 
   @override
   State<DeviceDetailScreen> createState() => _DeviceDetailScreenState();
 }
 
 class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
-  TimeRangeFilter _selectedRange = TimeRangeFilter.last12Hours;
+  TimeRangeFilter _selectedRange = TimeRangeFilter.live60Seconds;
 
-  /// Verilen zaman serisini seçili [TimeRangeFilter] penceresine göre filtreler.
-  ///
-  /// Referans olarak cihazın son ölçüm zamanı alınır; böylece veri akışı
-  /// gecikse veya geçmişe dönük kayıt incelense bile filtre tutarlı çalışır.
-  List<SensorPoint> _filterPoints(List<SensorPoint> points) {
+  /// Geçmiş veriyi seçili saat aralığına göre filtreler.
+  List<SensorPoint> _filterHistoricalPoints(
+    List<SensorPoint> points,
+    DateTime? anchorTime,
+  ) {
     final duration = _selectedRange.duration;
     if (duration == null || points.isEmpty) {
       return points;
     }
 
-    final anchorTime = widget.device.lastUpdated ?? points.last.timestamp;
-    final cutoff = anchorTime.subtract(duration);
+    final ref = anchorTime ?? points.last.timestamp;
+    final cutoff = ref.subtract(duration);
 
     return points
         .where((point) => !point.timestamp.isBefore(cutoff))
@@ -56,162 +64,275 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final isDark = theme.brightness == Brightness.dark;
-    final device = widget.device;
 
-    final filteredWaterData = _filterPoints(device.waterLevelData);
-    final filteredCurrentData = _filterPoints(device.currentData);
+    return StreamBuilder<List<WellDevice>>(
+      stream: widget.liveService.stream,
+      initialData: widget.liveService.currentDevices,
+      builder: (context, snapshot) {
+        final devices = snapshot.data ?? widget.liveService.currentDevices;
+        final device = devices.firstWhere(
+          (d) => d.id == widget.deviceId,
+          orElse: () => devices.first,
+        );
 
-    final waterColor =
-        isDark ? const Color(0xFF38BDF8) : const Color(0xFF0284C7);
-    final currentColor =
-        isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706);
+        final isLiveMode = _selectedRange.isLive;
+        final isRunning = widget.liveService.isRunning;
+        final activeScenario = widget.liveService.scenarioFor(device.id);
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(device.name),
-            Text(
-              '${device.id} • ${device.location}',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ],
-        ),
-      ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
-        children: [
-          _DeviceStatusHeader(device: device),
-          const SizedBox(height: 16),
+        final waterPoints = isLiveMode
+            ? device.liveWaterLevelData
+            : _filterHistoricalPoints(
+                device.waterLevelData,
+                device.waterLevelData.isEmpty
+                    ? null
+                    : device.waterLevelData.last.timestamp,
+              );
+        final currentPoints = isLiveMode
+            ? device.liveCurrentData
+            : _filterHistoricalPoints(
+                device.currentData,
+                device.currentData.isEmpty
+                    ? null
+                    : device.currentData.last.timestamp,
+              );
 
-          // Zaman aralığı seçici (Son 6 Saat / Son 12 Saat / Tümü)
-          SegmentedButton<TimeRangeFilter>(
-            segments: TimeRangeFilter.values
-                .map(
-                  (range) => ButtonSegment<TimeRangeFilter>(
-                    value: range,
-                    label: Text(range.label),
+        // Su seviyesi ve pompa akımı çizgi renkleri anlık duruma göre
+        // (Normal: Yeşil / Uyarı: Turuncu / Kritik: Kırmızı) dinamik değişir.
+        final waterColor = WellStatusStyle.colorFor(
+          device.waterStatus,
+          colorScheme,
+          theme.brightness,
+        );
+        final currentColor = WellStatusStyle.colorFor(
+          device.currentStatus,
+          colorScheme,
+          theme.brightness,
+        );
+
+        final lastUpdated = device.lastUpdated;
+        final lastTimeText = lastUpdated == null
+            ? '--:--:--'
+            : TimeSeriesChart.formatEpochToHourMinuteSecond(
+                lastUpdated.millisecondsSinceEpoch.toDouble(),
+              );
+
+        return Scaffold(
+          appBar: AppBar(
+            title: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(device.name),
+                Text(
+                  '${device.id} • ${device.location}',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: colorScheme.onSurfaceVariant,
                   ),
-                )
-                .toList(growable: false),
-            selected: {_selectedRange},
-            showSelectedIcon: false,
-            onSelectionChanged: (selection) {
-              setState(() {
-                _selectedRange = selection.first;
-              });
-            },
+                ),
+              ],
+            ),
+            actions: [
+              IconButton(
+                tooltip: isRunning ? 'Canlı akışı duraklat' : 'Canlı akışı başlat',
+                onPressed: widget.liveService.toggleRunning,
+                icon: Icon(
+                  isRunning
+                      ? Icons.pause_circle_outline_rounded
+                      : Icons.play_circle_outline_rounded,
+                ),
+              ),
+              const SizedBox(width: 4),
+            ],
           ),
-          const SizedBox(height: 16),
+          body: ListView(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+            children: [
+              // 3 kademeli canlı durum göstergesi (Normal / Uyarı / Kritik)
+              StatusIndicatorBar(
+                status: device.overallStatus,
+                subtitle:
+                    '${WellStatusStyle.summaryFor(device.overallStatus)} • Son veri: $lastTimeText',
+                isLive: isRunning,
+              ),
+              const SizedBox(height: 14),
 
-          // 1. Kart: Yeraltı Su Seviyesi (m)
-          _MetricChartCard(
-            title: 'Yeraltı Su Seviyesi',
-            subtitle: 'Kuyu içi statik/dinamik su yüksekliği',
-            unit: 'm',
-            icon: Icons.water_drop_outlined,
-            accentColor: waterColor,
-            points: filteredWaterData,
-            latestValue: device.latestWaterLevel,
-            warningThreshold: device.waterWarningThreshold,
-            thresholdDirection: ThresholdDirection.below,
-            thresholdDescription:
-                'Alt Eşik: ${device.waterWarningThreshold.toStringAsFixed(1)} m',
-            isCritical: device.isWaterLevelCritical,
-            criticalNote: 'Kuru çalışma riski (eşik altı)',
-          ),
-          const SizedBox(height: 16),
+              // Zaman aralığı seçici (Canlı 60 sn / 6 Saat / 12 Saat / Tümü)
+              SegmentedButton<TimeRangeFilter>(
+                segments: TimeRangeFilter.values
+                    .map(
+                      (range) => ButtonSegment<TimeRangeFilter>(
+                        value: range,
+                        label: Text(
+                          range.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    )
+                    .toList(growable: false),
+                selected: {_selectedRange},
+                showSelectedIcon: false,
+                onSelectionChanged: (selection) {
+                  setState(() {
+                    _selectedRange = selection.first;
+                  });
+                },
+              ),
 
-          // 2. Kart: Pompa Motor Akımı (A)
-          _MetricChartCard(
-            title: 'Pompa Motor Akımı',
-            subtitle: 'Dalgıç pompa faz akımı takibi',
-            unit: 'A',
-            icon: Icons.electric_bolt_outlined,
-            accentColor: currentColor,
-            points: filteredCurrentData,
-            latestValue: device.latestCurrent,
-            warningThreshold: device.currentWarningThreshold,
-            thresholdDirection: ThresholdDirection.above,
-            thresholdDescription:
-                'Üst Eşik: ${device.currentWarningThreshold.toStringAsFixed(1)} A',
-            isCritical: device.isCurrentCritical,
-            criticalNote: 'Aşırı akım uyarısı (eşik üstü)',
+              // Canlı moddayken demo ve test için senaryo kontrol çubuğu
+              if (isLiveMode) ...[
+                const SizedBox(height: 12),
+                _ScenarioControlCard(
+                  activeScenario: activeScenario,
+                  isRunning: isRunning,
+                  onScenarioSelected: (scenario) {
+                    widget.liveService.setScenario(device.id, scenario);
+                    if (!widget.liveService.isRunning) {
+                      widget.liveService.start();
+                    }
+                  },
+                  onToggleRunning: widget.liveService.toggleRunning,
+                ),
+              ],
+              const SizedBox(height: 16),
+
+              // 1. Kart: Yeraltı Su Seviyesi (m)
+              _MetricChartCard(
+                title: 'Yeraltı Su Seviyesi',
+                subtitle: isLiveMode
+                    ? 'Son 60 saniye canlı akış (1 sn aralıkla kayar)'
+                    : 'Kuyu içi statik/dinamik su yüksekliği',
+                unit: 'm',
+                icon: Icons.water_drop_outlined,
+                accentColor: waterColor,
+                status: device.waterStatus,
+                points: waterPoints,
+                latestValue: device.latestWaterLevel,
+                warningThreshold: device.waterWarningThreshold,
+                criticalThreshold: device.waterCriticalThreshold,
+                thresholdDirection: ThresholdDirection.below,
+                warningLabel:
+                    'Uyarı: ${device.waterWarningThreshold.toStringAsFixed(1)} m',
+                criticalLabel:
+                    'Kritik: ${device.waterCriticalThreshold.toStringAsFixed(1)} m',
+                isLiveMode: isLiveMode,
+                liveWindowDuration: widget.liveService.windowDuration,
+                statusNote: switch (device.waterStatus) {
+                  WellStatus.normal => null,
+                  WellStatus.warning =>
+                    'Su seviyesi uyarı eşiğinin (${device.waterWarningThreshold.toStringAsFixed(1)} m) altında',
+                  WellStatus.critical =>
+                    'Kuru çalışma riski! Kritik eşiğin (${device.waterCriticalThreshold.toStringAsFixed(1)} m) altında',
+                },
+              ),
+              const SizedBox(height: 16),
+
+              // 2. Kart: Pompa Motor Akımı (A)
+              _MetricChartCard(
+                title: 'Pompa Motor Akımı',
+                subtitle: isLiveMode
+                    ? 'Son 60 saniye canlı faz akımı takibi'
+                    : 'Dalgıç pompa faz akımı geçmişi',
+                unit: 'A',
+                icon: Icons.electric_bolt_outlined,
+                accentColor: currentColor,
+                status: device.currentStatus,
+                points: currentPoints,
+                latestValue: device.latestCurrent,
+                warningThreshold: device.currentWarningThreshold,
+                criticalThreshold: device.currentCriticalThreshold,
+                thresholdDirection: ThresholdDirection.above,
+                warningLabel:
+                    'Uyarı: ${device.currentWarningThreshold.toStringAsFixed(1)} A',
+                criticalLabel:
+                    'Kritik: ${device.currentCriticalThreshold.toStringAsFixed(1)} A',
+                isLiveMode: isLiveMode,
+                liveWindowDuration: widget.liveService.windowDuration,
+                statusNote: switch (device.currentStatus) {
+                  WellStatus.normal => null,
+                  WellStatus.warning =>
+                    'Motor akımı uyarı eşiğinin (${device.currentWarningThreshold.toStringAsFixed(1)} A) üstünde',
+                  WellStatus.critical =>
+                    'Aşırı yük uyarısı! Kritik eşiğin (${device.currentCriticalThreshold.toStringAsFixed(1)} A) üstünde',
+                },
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
 
-class _DeviceStatusHeader extends StatelessWidget {
-  const _DeviceStatusHeader({required this.device});
+class _ScenarioControlCard extends StatelessWidget {
+  const _ScenarioControlCard({
+    required this.activeScenario,
+    required this.isRunning,
+    required this.onScenarioSelected,
+    required this.onToggleRunning,
+  });
 
-  final WellDevice device;
+  final SimulationScenario activeScenario;
+  final bool isRunning;
+  final ValueChanged<SimulationScenario> onScenarioSelected;
+  final VoidCallback onToggleRunning;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-    final hasWarning = device.hasWarning;
 
-    final containerColor = hasWarning
-        ? colorScheme.errorContainer
-        : colorScheme.primaryContainer;
-    final contentColor = hasWarning
-        ? colorScheme.onErrorContainer
-        : colorScheme.onPrimaryContainer;
-
-    final lastUpdated = device.lastUpdated;
-    final lastTimeText = lastUpdated == null
-        ? '--:--'
-        : TimeSeriesChart.formatEpochToHourMinute(
-            lastUpdated.millisecondsSinceEpoch.toDouble(),
-          );
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: containerColor.withValues(alpha: 0.72),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Row(
-        children: [
-          Icon(
-            hasWarning
-                ? Icons.warning_amber_rounded
-                : Icons.verified_outlined,
-            color: contentColor,
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
               children: [
-                Text(
-                  hasWarning
-                      ? 'Kritik Eşik İhlali Algılandı'
-                      : 'Pompa ve Kuyu Normal Çalışıyor',
-                  style: theme.textTheme.titleSmall?.copyWith(
-                    color: contentColor,
-                    fontWeight: FontWeight.w700,
+                Icon(
+                  Icons.tune_rounded,
+                  size: 16,
+                  color: colorScheme.primary,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Canlı Simülasyon Senaryosu',
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  'Son veri paketi: $lastTimeText • ${device.waterLevelData.length} kayıt',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: contentColor.withValues(alpha: 0.85),
+                TextButton.icon(
+                  onPressed: onToggleRunning,
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
                   ),
+                  icon: Icon(
+                    isRunning ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                    size: 18,
+                  ),
+                  label: Text(isRunning ? 'Duraklat' : 'Devam Et'),
                 ),
               ],
             ),
-          ),
-        ],
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: SimulationScenario.values.map((scenario) {
+                final selected = scenario == activeScenario;
+                return ChoiceChip(
+                  label: Text(scenario.label),
+                  selected: selected,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: (_) => onScenarioSelected(scenario),
+                );
+              }).toList(growable: false),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -224,13 +345,17 @@ class _MetricChartCard extends StatelessWidget {
     required this.unit,
     required this.icon,
     required this.accentColor,
+    required this.status,
     required this.points,
     required this.latestValue,
     required this.warningThreshold,
+    required this.criticalThreshold,
     required this.thresholdDirection,
-    required this.thresholdDescription,
-    required this.isCritical,
-    required this.criticalNote,
+    required this.warningLabel,
+    required this.criticalLabel,
+    required this.isLiveMode,
+    required this.liveWindowDuration,
+    required this.statusNote,
   });
 
   final String title;
@@ -238,13 +363,17 @@ class _MetricChartCard extends StatelessWidget {
   final String unit;
   final IconData icon;
   final Color accentColor;
+  final WellStatus status;
   final List<SensorPoint> points;
   final double latestValue;
   final double warningThreshold;
+  final double criticalThreshold;
   final ThresholdDirection thresholdDirection;
-  final String thresholdDescription;
-  final bool isCritical;
-  final String criticalNote;
+  final String warningLabel;
+  final String criticalLabel;
+  final bool isLiveMode;
+  final Duration liveWindowDuration;
+  final String? statusNote;
 
   @override
   Widget build(BuildContext context) {
@@ -253,16 +382,26 @@ class _MetricChartCard extends StatelessWidget {
     final stats = SeriesStats.fromPoints(points);
 
     return Card(
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(
+          color: status == WellStatus.normal
+              ? colorScheme.outlineVariant.withValues(alpha: 0.6)
+              : accentColor.withValues(alpha: 0.55),
+          width: status == WellStatus.normal ? 1 : 1.4,
+        ),
+      ),
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Kart başlığı ve anlık değer
+            // Kart başlığı, durum rozeti ve anlık değer
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 240),
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
                     color: accentColor.withValues(alpha: 0.14),
@@ -275,11 +414,19 @@ class _MetricChartCard extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        title,
-                        style: theme.textTheme.titleMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        ),
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              title,
+                              style: theme.textTheme.titleMedium?.copyWith(
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          StatusBadgeChip(status: status),
+                        ],
                       ),
                       const SizedBox(height: 2),
                       Text(
@@ -291,14 +438,15 @@ class _MetricChartCard extends StatelessWidget {
                     ],
                   ),
                 ),
+                const SizedBox(width: 8),
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Text(
-                      '${latestValue.toStringAsFixed(1)} $unit',
+                      '${latestValue.toStringAsFixed(2)} $unit',
                       style: theme.textTheme.titleLarge?.copyWith(
                         fontWeight: FontWeight.w800,
-                        color: isCritical ? colorScheme.error : accentColor,
+                        color: accentColor,
                         fontFeatures: const [FontFeature.tabularFigures()],
                       ),
                     ),
@@ -313,28 +461,30 @@ class _MetricChartCard extends StatelessWidget {
               ],
             ),
 
-            if (isCritical) ...[
+            if (statusNote != null) ...[
               const SizedBox(height: 10),
-              Container(
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 240),
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                 decoration: BoxDecoration(
-                  color: colorScheme.error.withValues(alpha: 0.12),
+                  color: accentColor.withValues(alpha: 0.12),
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Row(
-                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Icon(
-                      Icons.error_outline,
+                      WellStatusStyle.iconFor(status),
                       size: 16,
-                      color: colorScheme.error,
+                      color: accentColor,
                     ),
                     const SizedBox(width: 6),
-                    Text(
-                      criticalNote,
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        color: colorScheme.error,
-                        fontWeight: FontWeight.w600,
+                    Expanded(
+                      child: Text(
+                        statusNote!,
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: accentColor,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ],
@@ -344,7 +494,7 @@ class _MetricChartCard extends StatelessWidget {
 
             const SizedBox(height: 14),
 
-            // Seçili zaman aralığına ait Min / Ortalama / Max kutucukları
+            // Seçili pencereye ait Min / Ortalama / Max kutucukları
             Row(
               children: [
                 Expanded(
@@ -352,7 +502,7 @@ class _MetricChartCard extends StatelessWidget {
                     label: 'Min',
                     value: stats == null
                         ? '--'
-                        : '${stats.min.toStringAsFixed(1)} $unit',
+                        : '${stats.min.toStringAsFixed(2)} $unit',
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -361,7 +511,7 @@ class _MetricChartCard extends StatelessWidget {
                     label: 'Ortalama',
                     value: stats == null
                         ? '--'
-                        : '${stats.average.toStringAsFixed(1)} $unit',
+                        : '${stats.average.toStringAsFixed(2)} $unit',
                     highlightedColor: accentColor,
                   ),
                 ),
@@ -371,24 +521,28 @@ class _MetricChartCard extends StatelessWidget {
                     label: 'Max',
                     value: stats == null
                         ? '--'
-                        : '${stats.max.toStringAsFixed(1)} $unit',
+                        : '${stats.max.toStringAsFixed(2)} $unit',
                   ),
                 ),
               ],
             ),
             const SizedBox(height: 18),
 
-            // Tam boyutlu interaktif zaman serisi grafiği
+            // Tam boyutlu interaktif zaman serisi grafiği (canlıda 60 sn kayar)
             SizedBox(
-              height: 220,
+              height: 225,
               child: TimeSeriesChart(
                 points: points,
                 unit: unit,
                 lineColor: accentColor,
                 isCompact: false,
                 warningThreshold: warningThreshold,
+                criticalThreshold: criticalThreshold,
                 thresholdDirection: thresholdDirection,
-                thresholdLabel: thresholdDescription,
+                warningThresholdLabel: warningLabel,
+                criticalThresholdLabel: criticalLabel,
+                fixedWindowDuration: isLiveMode ? liveWindowDuration : null,
+                showSeconds: isLiveMode,
               ),
             ),
             const SizedBox(height: 10),
@@ -403,7 +557,9 @@ class _MetricChartCard extends StatelessWidget {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    'Saat ve değeri incelemek için grafik üzerinde dokunun veya kaydırın.',
+                    isLiveMode
+                        ? 'Grafik her saniye sola kayar; değer incelemek için dokunun.'
+                        : 'Saat ve değeri incelemek için grafik üzerinde dokunun veya kaydırın.',
                     style: theme.textTheme.labelSmall?.copyWith(
                       color: colorScheme.onSurfaceVariant,
                     ),

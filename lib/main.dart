@@ -1,8 +1,7 @@
 import 'package:flutter/material.dart';
 
-import 'data/mock_sensor_data.dart';
-import 'models/sensor_models.dart';
 import 'screens/dashboard_screen.dart';
+import 'services/live_sensor_stream.dart';
 
 void main() {
   runApp(const SmartWellMonitorApp());
@@ -10,17 +9,37 @@ void main() {
 
 /// Akıllı Yeraltı Suyu İzleme ve Pompa Koruma Sistemi ana uygulama bileşeni.
 class SmartWellMonitorApp extends StatefulWidget {
-  const SmartWellMonitorApp({super.key});
+  const SmartWellMonitorApp({
+    super.key,
+    this.liveService,
+  });
+
+  /// Testlerde veya dış kaynak enjeksiyonunda özel servis geçmek için opsiyonel.
+  final LiveSensorStreamService? liveService;
 
   @override
   State<SmartWellMonitorApp> createState() => _SmartWellMonitorAppState();
 }
 
 class _SmartWellMonitorAppState extends State<SmartWellMonitorApp> {
-  // Uygulama ilk açıldığında sahte (mock) kuyu verileri bir kez üretilir.
-  // Gelecek aşamalarda bu liste bir Stream / WebSocket deposundan beslenecektir.
-  late final List<WellDevice> _devices = MockSensorData.getDevices();
+  late final LiveSensorStreamService _liveService;
+  late final bool _ownsService;
   ThemeMode _themeMode = ThemeMode.system;
+
+  @override
+  void initState() {
+    super.initState();
+    _ownsService = widget.liveService == null;
+    _liveService = widget.liveService ?? LiveSensorStreamService();
+  }
+
+  @override
+  void dispose() {
+    if (_ownsService) {
+      _liveService.dispose();
+    }
+    super.dispose();
+  }
 
   bool _isCurrentlyDark(BuildContext context) {
     if (_themeMode == ThemeMode.system) {
@@ -81,7 +100,7 @@ class _SmartWellMonitorAppState extends State<SmartWellMonitorApp> {
       themeMode: _themeMode,
       home: Builder(
         builder: (innerContext) => DashboardScreen(
-          devices: _devices,
+          liveService: _liveService,
           isDarkMode: _isCurrentlyDark(innerContext),
           onToggleTheme: () => _toggleTheme(innerContext),
         ),

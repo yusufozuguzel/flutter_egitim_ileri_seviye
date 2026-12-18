@@ -1,3 +1,19 @@
+/// Cihaz ve sensörlerin 3 kademeli çalışma durumunu temsil eder.
+///
+/// - [WellStatus.normal]: Tüm değerler güvenli aralıkta (Yeşil).
+/// - [WellStatus.warning]: Değer uyarı eşiğine ulaştı, yakından izlenmeli (Turuncu).
+/// - [WellStatus.critical]: Kritik eşik aşıldı, kuru çalışma/aşırı yük riski (Kırmızı).
+enum WellStatus {
+  normal('Normal'),
+  warning('Uyarı'),
+  critical('Kritik');
+
+  const WellStatus(this.label);
+
+  /// Arayüzde gösterilecek Türkçe durum etiketi.
+  final String label;
+}
+
 /// Tek bir sensör ölçümünü temsil eden değişmez (immutable) zaman serisi noktası.
 ///
 /// İleride MQTT / WebSocket üzerinden gelen canlı paketler doğrudan
@@ -59,8 +75,12 @@ class WellDevice {
     required this.location,
     required this.waterLevelData,
     required this.currentData,
+    required this.liveWaterLevelData,
+    required this.liveCurrentData,
     required this.waterWarningThreshold,
+    required this.waterCriticalThreshold,
     required this.currentWarningThreshold,
+    required this.currentCriticalThreshold,
   });
 
   /// Benzersiz cihaz kodu (örn. `KUYU-01`).
@@ -72,29 +92,41 @@ class WellDevice {
   /// Kuyunun bulunduğu tarla / bölge bilgisi.
   final String location;
 
-  /// Yeraltı su seviyesi (metre) zaman serisi verileri.
-  /// Değerler kronolojik sırada (eskiden yeniye) saklanır.
+  /// Uzun vadeli (saatlik) yeraltı su seviyesi (m) geçmiş verileri.
   final List<SensorPoint> waterLevelData;
 
-  /// Pompa motor akımı (Amper) zaman serisi verileri.
-  /// Değerler kronolojik sırada (eskiden yeniye) saklanır.
+  /// Uzun vadeli (saatlik) pompa motor akımı (A) geçmiş verileri.
   final List<SensorPoint> currentData;
 
-  /// Kritik alt su seviyesi eşiği (m).
-  /// Su seviyesi bu değerin ALTINA düşerse kuru çalışma riski oluşur.
+  /// Saniye bazlı canlı akan son 60 saniyelik yeraltı su seviyesi (m) penceresi.
+  final List<SensorPoint> liveWaterLevelData;
+
+  /// Saniye bazlı canlı akan son 60 saniyelik pompa motor akımı (A) penceresi.
+  final List<SensorPoint> liveCurrentData;
+
+  /// Uyarı su seviyesi eşiği (m) — bu değerin altı [WellStatus.warning].
   final double waterWarningThreshold;
 
-  /// Kritik üst pompa akımı eşiği (A).
-  /// Motor akımı bu değerin ÜSTÜNE çıkarsa aşırı yüklenme riski oluşur.
+  /// Kritik alt su seviyesi eşiği (m) — bu değerin altı [WellStatus.critical].
+  final double waterCriticalThreshold;
+
+  /// Uyarı pompa akımı eşiği (A) — bu değerin üstü [WellStatus.warning].
   final double currentWarningThreshold;
 
-  /// En güncel su seviyesi ölçüm noktası.
-  SensorPoint? get latestWaterLevelPoint =>
-      waterLevelData.isEmpty ? null : waterLevelData.last;
+  /// Kritik üst pompa akımı eşiği (A) — bu değerin üstü [WellStatus.critical].
+  final double currentCriticalThreshold;
 
-  /// En güncel pompa motor akımı ölçüm noktası.
-  SensorPoint? get latestCurrentPoint =>
-      currentData.isEmpty ? null : currentData.last;
+  /// En güncel su seviyesi ölçüm noktası (canlı akış öncelikli).
+  SensorPoint? get latestWaterLevelPoint {
+    if (liveWaterLevelData.isNotEmpty) return liveWaterLevelData.last;
+    return waterLevelData.isEmpty ? null : waterLevelData.last;
+  }
+
+  /// En güncel pompa motor akımı ölçüm noktası (canlı akış öncelikli).
+  SensorPoint? get latestCurrentPoint {
+    if (liveCurrentData.isNotEmpty) return liveCurrentData.last;
+    return currentData.isEmpty ? null : currentData.last;
+  }
 
   /// En güncel su seviyesi değeri (m). Veri yoksa `0.0` döner.
   double get latestWaterLevel => latestWaterLevelPoint?.value ?? 0.0;
@@ -111,14 +143,58 @@ class WellDevice {
     return waterTime.isAfter(currentTime) ? waterTime : currentTime;
   }
 
+  /// Su seviyesi için 3 kademeli durum hesabı (düşük değer daha risklidir).
+  WellStatus get waterStatus {
+    if (latestWaterLevelPoint == null) return WellStatus.normal;
+    if (latestWaterLevel < waterCriticalThreshold) return WellStatus.critical;
+    if (latestWaterLevel < waterWarningThreshold) return WellStatus.warning;
+    return WellStatus.normal;
+  }
+
+  /// Pompa motor akımı için 3 kademeli durum hesabı (yüksek değer daha risklidir).
+  WellStatus get currentStatus {
+    if (latestCurrentPoint == null) return WellStatus.normal;
+    if (latestCurrent > currentCriticalThreshold) return WellStatus.critical;
+    if (latestCurrent > currentWarningThreshold) return WellStatus.warning;
+    return WellStatus.normal;
+  }
+
+  /// Kuyunun genel durumu: su seviyesi ve akım durumlarından en kritik olanı seçer.
+  WellStatus get overallStatus {
+    final worstIndex = waterStatus.index >= currentStatus.index
+        ? waterStatus.index
+        : currentStatus.index;
+    return WellStatus.values[worstIndex];
+  }
+
   /// Anlık su seviyesi kritik eşiğin altında mı?
-  bool get isWaterLevelCritical =>
-      waterLevelData.isNotEmpty && latestWaterLevel < waterWarningThreshold;
+  bool get isWaterLevelCritical => waterStatus == WellStatus.critical;
 
   /// Anlık pompa akımı kritik eşiğin üstünde mi?
-  bool get isCurrentCritical =>
-      currentData.isNotEmpty && latestCurrent > currentWarningThreshold;
+  bool get isCurrentCritical => currentStatus == WellStatus.critical;
 
-  /// Herhangi bir metrikte aktif alarm/uyarı durumu var mı?
-  bool get hasWarning => isWaterLevelCritical || isCurrentCritical;
+  /// Herhangi bir metrikte Uyarı veya Kritik durum var mı?
+  bool get hasWarning => overallStatus != WellStatus.normal;
+
+  /// Canlı akışta her saniye yeni anlık kopya (immutable snapshot) üretmek için.
+  WellDevice copyWith({
+    List<SensorPoint>? waterLevelData,
+    List<SensorPoint>? currentData,
+    List<SensorPoint>? liveWaterLevelData,
+    List<SensorPoint>? liveCurrentData,
+  }) {
+    return WellDevice(
+      id: id,
+      name: name,
+      location: location,
+      waterLevelData: waterLevelData ?? this.waterLevelData,
+      currentData: currentData ?? this.currentData,
+      liveWaterLevelData: liveWaterLevelData ?? this.liveWaterLevelData,
+      liveCurrentData: liveCurrentData ?? this.liveCurrentData,
+      waterWarningThreshold: waterWarningThreshold,
+      waterCriticalThreshold: waterCriticalThreshold,
+      currentWarningThreshold: currentWarningThreshold,
+      currentCriticalThreshold: currentCriticalThreshold,
+    );
+  }
 }

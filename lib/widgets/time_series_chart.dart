@@ -6,15 +6,15 @@ import 'package:flutter/material.dart';
 import '../models/sensor_models.dart';
 
 /// Eşik karşılaştırma yönü:
-/// - [ThresholdDirection.below]: Değer eşiğin ALTINA düştüğünde kritik (örn. su seviyesi).
-/// - [ThresholdDirection.above]: Değer eşiğin ÜSTÜNE çıktığında kritik (örn. motor akımı).
+/// - [ThresholdDirection.below]: Değer eşiğin ALTINA düştüğünde risk artar (su seviyesi).
+/// - [ThresholdDirection.above]: Değer eşiğin ÜSTÜNE çıktığında risk artar (motor akımı).
 enum ThresholdDirection { below, above }
 
-/// `fl_chart` tabanlı, yeniden kullanılabilir zaman serisi grafik bileşeni.
+/// `fl_chart` tabanlı, hem geçmiş veriler hem de saniyelik canlı kayan pencere
+/// (60 sn) için yeniden kullanılabilir zaman serisi grafik bileşeni.
 ///
 /// X ekseninde dizi indeksi (0, 1, 2...) yerine gerçek Unix epoch zaman damgası
-/// (`timestamp.millisecondsSinceEpoch`) kullanır. Böylece ileride düzensiz
-/// aralıklı IoT/MQTT paketleri geldiğinde zaman ölçeği bozulmaz.
+/// (`timestamp.millisecondsSinceEpoch`) kullanır.
 class TimeSeriesChart extends StatelessWidget {
   const TimeSeriesChart({
     super.key,
@@ -23,8 +23,12 @@ class TimeSeriesChart extends StatelessWidget {
     required this.lineColor,
     this.isCompact = false,
     this.warningThreshold,
+    this.criticalThreshold,
     this.thresholdDirection = ThresholdDirection.below,
-    this.thresholdLabel,
+    this.warningThresholdLabel,
+    this.criticalThresholdLabel,
+    this.fixedWindowDuration,
+    this.showSeconds = false,
   });
 
   /// Çizilecek kronolojik sensör noktaları.
@@ -33,23 +37,37 @@ class TimeSeriesChart extends StatelessWidget {
   /// Ölçüm birimi (örn. `m`, `A`).
   final String unit;
 
-  /// Ana çizgi ve dolgu rengi.
+  /// Ana çizgi ve alan dolgusu rengi (duruma göre dinamik değiştirilebilir).
   final Color lineColor;
 
-  /// `true` ise ana panel kartları için mini sparkline modunda çizilir
-  /// (eksenler, grid, noktalar ve tooltip gizlenir).
+  /// `true` ise ana panel kartları için mini sparkline modunda çizilir.
   /// `false` ise detay ekranı için eksenli, eşik çizgili ve interaktif mod açılır.
   final bool isCompact;
 
-  /// Kritik eşik değeri. Yalnızca `isCompact == false` iken kesikli kırmızı
-  /// yatay çizgi (`HorizontalLine`) olarak çizilir.
+  /// Uyarı eşiği (turuncu kesikli yatay çizgi).
   final double? warningThreshold;
 
-  /// Kritik nokta vurgusunun eşik altı mı yoksa eşik üstü mü olduğunu belirler.
+  /// Kritik eşik (kırmızı kesikli yatay çizgi).
+  final double? criticalThreshold;
+
+  /// Eşik ihlali yönü (altı mı, üstü mü kritik?).
   final ThresholdDirection thresholdDirection;
 
-  /// Eşik çizgisi üzerinde gösterilecek kısa etiket (boş bırakılırsa otomatik üretilir).
-  final String? thresholdLabel;
+  /// Uyarı çizgisi etiketi.
+  final String? warningThresholdLabel;
+
+  /// Kritik çizgisi etiketi.
+  final String? criticalThresholdLabel;
+
+  /// Verildiğinde (örn. `Duration(seconds: 60)`), X ekseni son ölçümden geriye
+  /// doğru sabit genişlikte bir kayan pencere (sliding window) olarak kilitlenir
+  /// ve saniyelik güncellemelerde titremesiz (Duration.zero) akar.
+  final Duration? fixedWindowDuration;
+
+  /// `true` ise X ekseni ve tooltip `HH:mm:ss`, `false` ise `HH:mm` gösterilir.
+  final bool showSeconds;
+
+  bool get _isLiveSlidingWindow => fixedWindowDuration != null;
 
   @override
   Widget build(BuildContext context) {
@@ -67,28 +85,25 @@ class TimeSeriesChart extends StatelessWidget {
       );
     }
 
-    // Düzensiz sırayla gelebilecek dış verileri garantiye almak için zamana göre sırala.
     final sortedPoints = List<SensorPoint>.of(points)
       ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
 
-    // X EKSENİ HESABI (Epoch ms):
-    // Her noktanın X koordinatı, indeks yerine gerçek zaman damgasının milisaniye
-    // karşılığıdır. Bu sayede 15 dk ile 1 saat arasındaki zaman boşluğu grafikte
-    // gerçek oranıyla görünür.
-    var minX = sortedPoints.first.timestamp.millisecondsSinceEpoch.toDouble();
+    // X EKSENİ HESABI (Epoch ms + Kayan Pencere):
+    // Canlı modda sabit 60 saniyelik pencere (maxX - 60s .. maxX) kullanılır.
+    // Böylece her saniye yeni veri geldikçe grafik sola doğru akıcı biçimde kayar.
     var maxX = sortedPoints.last.timestamp.millisecondsSinceEpoch.toDouble();
+    var minX = _isLiveSlidingWindow
+        ? maxX - fixedWindowDuration!.inMilliseconds.toDouble()
+        : sortedPoints.first.timestamp.millisecondsSinceEpoch.toDouble();
 
-    // Tek nokta gelmesi durumunda fl_chart'ta 0 genişlik hatasını önlemek için
-    // +/- 30 dakikalık güvenlik payı eklenir.
+    // Tek nokta gelmesi durumunda fl_chart'ta 0 genişlik hatasını önle.
     if ((maxX - minX).abs() < 1) {
-      const thirtyMinutesMs = 30 * 60 * 1000.0;
-      minX -= thirtyMinutesMs;
-      maxX += thirtyMinutesMs;
+      final fallbackMarginMs =
+          showSeconds ? 30 * 1000.0 : 30 * 60 * 1000.0;
+      minX -= fallbackMarginMs;
+      maxX += fallbackMarginMs;
     }
 
-    // Y EKSENİ DİNAMİK SINIR HESABI:
-    // Verideki en küçük ve en büyük değerler bulunur; tam grafik modunda
-    // kritik eşik çizgisinin kadraj dışına taşmaması için eşik değeri de dahil edilir.
     final yBounds = _calculateYAxisBounds(sortedPoints);
     final xInterval = _calculateTimeIntervalMs(maxX - minX);
 
@@ -133,12 +148,12 @@ class TimeSeriesChart extends StatelessWidget {
           LineChartBarData(
             spots: spots,
             isCurved: true,
-            curveSmoothness: 0.25,
+            curveSmoothness: 0.22,
             preventCurveOverShooting: true,
             color: lineColor,
             barWidth: isCompact ? 2.2 : 2.8,
             isStrokeCapRound: true,
-            dotData: _buildDotData(colorScheme),
+            dotData: _buildDotData(colorScheme, lastSpot: spots.last),
             belowBarData: BarAreaData(
               show: true,
               gradient: LinearGradient(
@@ -153,11 +168,16 @@ class TimeSeriesChart extends StatelessWidget {
           ),
         ],
       ),
-      duration: const Duration(milliseconds: 250),
+      // Canlı kayan pencerede animasyon süresi 0 ms yapılarak her saniye
+      // çizginin yatayda gerilmeden akıcı kayması sağlanır.
+      duration: _isLiveSlidingWindow
+          ? Duration.zero
+          : const Duration(milliseconds: 240),
     );
   }
 
-  /// Verinin min/max aralığına göre dinamik alt/üst boşluklu Y ekseni sınırları üretir.
+  /// Verinin ve eşik çizgilerinin kadraj içinde rahat görünmesi için dinamik
+  /// alt/üst paylı Y ekseni sınırları hesaplar.
   _YAxisBounds _calculateYAxisBounds(List<SensorPoint> sortedPoints) {
     var rawMin = sortedPoints.first.value;
     var rawMax = sortedPoints.first.value;
@@ -167,19 +187,22 @@ class TimeSeriesChart extends StatelessWidget {
       if (point.value > rawMax) rawMax = point.value;
     }
 
-    // Tam görünümde kırmızı eşik çizgisi her zaman görünür kalsın.
-    if (!isCompact && warningThreshold != null) {
-      rawMin = math.min(rawMin, warningThreshold!);
-      rawMax = math.max(rawMax, warningThreshold!);
+    if (!isCompact) {
+      if (warningThreshold != null) {
+        rawMin = math.min(rawMin, warningThreshold!);
+        rawMax = math.max(rawMax, warningThreshold!);
+      }
+      if (criticalThreshold != null) {
+        rawMin = math.min(rawMin, criticalThreshold!);
+        rawMax = math.max(rawMax, criticalThreshold!);
+      }
     }
 
     final span = rawMax - rawMin;
-    // Tüm noktalar aynıysa (span == 0) grafik düz çizgi olarak ortalansın.
     final padding = span < 0.001
         ? math.max(1.0, rawMax.abs() * 0.15)
         : span * (isCompact ? 0.15 : 0.20);
 
-    // Su seviyesi ve akım fiziksel olarak negatif olmadığı için 0 altına taşırılmaz.
     final minY = rawMin >= 0 ? math.max(0.0, rawMin - padding) : rawMin - padding;
     final maxY = rawMax + padding;
     final interval = _niceStep((maxY - minY) / 4);
@@ -187,11 +210,14 @@ class TimeSeriesChart extends StatelessWidget {
     return _YAxisBounds(minY: minY, maxY: maxY, interval: interval);
   }
 
-  /// Toplam zaman aralığına göre X ekseni için okunaklı saat adımı (ms) seçer.
+  /// Zaman penceresine göre okunaklı X ekseni adımını (ms) seçer.
   double _calculateTimeIntervalMs(double spanMs) {
-    const minuteMs = 60 * 1000.0;
+    const secondMs = 1000.0;
+    const minuteMs = 60 * secondMs;
     const hourMs = 60 * minuteMs;
 
+    if (spanMs <= 90 * secondMs) return 15 * secondMs;
+    if (spanMs <= 5 * minuteMs) return minuteMs;
     if (spanMs <= 2 * hourMs) return 30 * minuteMs;
     if (spanMs <= 6 * hourMs) return 2 * hourMs;
     if (spanMs <= 12 * hourMs) return 3 * hourMs;
@@ -199,7 +225,6 @@ class TimeSeriesChart extends StatelessWidget {
     return 6 * hourMs;
   }
 
-  /// Y ekseni etiketlerinin temiz adımlarla (0.5, 1, 2, 5...) görünmesini sağlar.
   double _niceStep(double rawStep) {
     if (rawStep <= 0) return 1.0;
     final magnitude = math.pow(10, (math.log(rawStep) / math.ln10).floor());
@@ -261,17 +286,13 @@ class TimeSeriesChart extends StatelessWidget {
           reservedSize: 46,
           interval: yInterval,
           getTitlesWidget: (value, meta) {
-            // Üst/alt uç değerler komşu etiketle çakışmaması için gizlenir.
             if (value == meta.min || value == meta.max) {
               return const SizedBox.shrink();
             }
             return SideTitleWidget(
               meta: meta,
               space: 8,
-              child: Text(
-                value.toStringAsFixed(1),
-                style: labelStyle,
-              ),
+              child: Text(value.toStringAsFixed(1), style: labelStyle),
             );
           },
         ),
@@ -282,8 +303,6 @@ class TimeSeriesChart extends StatelessWidget {
           reservedSize: 30,
           interval: xInterval,
           getTitlesWidget: (value, meta) {
-            // Kenar etiketleri (minX/maxX) bir sonraki saat etiketine çok
-            // yakınsa çakışmayı önlemek için çizilmez.
             if (_shouldSkipEdgeTimeLabel(
               value: value,
               minX: minX,
@@ -293,10 +312,11 @@ class TimeSeriesChart extends StatelessWidget {
               return const SizedBox.shrink();
             }
 
-            // EPOCH -> HH:mm DÖNÜŞÜMÜ:
-            // Eksen üzerindeki milisaniye değerini yerel DateTime nesnesine
-            // çevirip iki haneli saat:dakika biçiminde yazdırıyoruz.
-            final timeText = formatEpochToHourMinute(value);
+            // EPOCH -> SAAT DÖNÜŞÜMÜ:
+            // Canlı modda HH:mm:ss, geçmiş modda HH:mm formatında gösterilir.
+            final timeText = showSeconds
+                ? formatEpochToHourMinuteSecond(value)
+                : formatEpochToHourMinute(value);
 
             return SideTitleWidget(
               meta: meta,
@@ -309,7 +329,6 @@ class TimeSeriesChart extends StatelessWidget {
     );
   }
 
-  /// İlk/son zaman damgasının en yakın periyodik etikete üst üste binmesini engeller.
   bool _shouldSkipEdgeTimeLabel({
     required double value,
     required double minX,
@@ -318,57 +337,105 @@ class TimeSeriesChart extends StatelessWidget {
   }) {
     if ((value - minX).abs() < 1) {
       final nextAligned = (minX / interval).ceil() * interval;
-      return (nextAligned - minX) < interval * 0.45;
+      return (nextAligned - minX) < interval * 0.48;
     }
     if ((value - maxX).abs() < 1) {
       final prevAligned = (maxX / interval).floor() * interval;
-      return (maxX - prevAligned) < interval * 0.45;
+      return (maxX - prevAligned) < interval * 0.48;
     }
     return false;
   }
 
   ExtraLinesData _buildThresholdLines(ThemeData theme) {
-    if (isCompact || warningThreshold == null) {
+    if (isCompact) {
       return const ExtraLinesData();
     }
 
+    final isDark = theme.brightness == Brightness.dark;
+    final warningColor =
+        isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706);
     final errorColor = theme.colorScheme.error;
-    final labelText =
-        thresholdLabel ?? 'Kritik Eşik: ${warningThreshold!.toStringAsFixed(1)} $unit';
 
-    return ExtraLinesData(
-      horizontalLines: [
+    final lines = <HorizontalLine>[];
+
+    if (warningThreshold != null) {
+      final label = warningThresholdLabel ??
+          'Uyarı: ${warningThreshold!.toStringAsFixed(1)} $unit';
+      lines.add(
         HorizontalLine(
           y: warningThreshold!,
-          color: errorColor.withValues(alpha: 0.9),
+          color: warningColor.withValues(alpha: 0.9),
+          strokeWidth: 1.4,
+          dashArray: const [5, 4],
+          label: HorizontalLineLabel(
+            show: true,
+            alignment: Alignment.topRight,
+            padding: const EdgeInsets.only(right: 6, bottom: 2),
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: warningColor,
+              fontWeight: FontWeight.w700,
+              fontSize: 10,
+            ),
+            labelResolver: (_) => label,
+          ),
+        ),
+      );
+    }
+
+    if (criticalThreshold != null) {
+      final label = criticalThresholdLabel ??
+          'Kritik: ${criticalThreshold!.toStringAsFixed(1)} $unit';
+      lines.add(
+        HorizontalLine(
+          y: criticalThreshold!,
+          color: errorColor.withValues(alpha: 0.92),
           strokeWidth: 1.6,
           dashArray: const [6, 4],
           label: HorizontalLineLabel(
             show: true,
             alignment: Alignment.topRight,
-            padding: const EdgeInsets.only(right: 6, bottom: 4),
+            padding: const EdgeInsets.only(right: 6, bottom: 2),
             style: theme.textTheme.labelSmall?.copyWith(
               color: errorColor,
               fontWeight: FontWeight.w700,
+              fontSize: 10,
             ),
-            labelResolver: (_) => labelText,
+            labelResolver: (_) => label,
           ),
         ),
-      ],
-    );
+      );
+    }
+
+    return ExtraLinesData(horizontalLines: lines);
   }
 
-  FlDotData _buildDotData(ColorScheme colorScheme) {
+  FlDotData _buildDotData(
+    ColorScheme colorScheme, {
+    required FlSpot lastSpot,
+  }) {
     if (isCompact) {
       return const FlDotData(show: false);
     }
 
-    // Tam grafik modunda yalnızca kritik eşiği ihlal eden noktaları kırmızı
-    // nokta olarak vurgula; böylece anomali anları tek bakışta seçilir.
+    // Canlı 60 sn modunda en güncel noktayı (uç noktayı) canlı işaretçi olarak
+    // vurgula; geçmiş modda kritik eşiği aşan tüm noktaları kırmızı işaretle.
+    if (_isLiveSlidingWindow) {
+      return FlDotData(
+        show: true,
+        checkToShowDot: (spot, _) => spot.x == lastSpot.x,
+        getDotPainter: (_, _, _, _) => FlDotCirclePainter(
+          radius: 4.5,
+          color: lineColor,
+          strokeWidth: 2.2,
+          strokeColor: colorScheme.surface,
+        ),
+      );
+    }
+
     return FlDotData(
       show: true,
       checkToShowDot: (spot, _) => _isPointCritical(spot.y),
-      getDotPainter: (spot, _, _, _) => FlDotCirclePainter(
+      getDotPainter: (_, _, _, _) => FlDotCirclePainter(
         radius: 3.6,
         color: colorScheme.error,
         strokeWidth: 1.5,
@@ -419,8 +486,10 @@ class TimeSeriesChart extends StatelessWidget {
         getTooltipColor: (_) => colorScheme.inverseSurface,
         getTooltipItems: (touchedSpots) {
           return touchedSpots.map((spot) {
-            final timeText = formatEpochToHourMinute(spot.x);
-            final valueText = '${spot.y.toStringAsFixed(1)} $unit';
+            final timeText = showSeconds
+                ? formatEpochToHourMinuteSecond(spot.x)
+                : formatEpochToHourMinute(spot.x);
+            final valueText = '${spot.y.toStringAsFixed(2)} $unit';
             return LineTooltipItem(
               '$timeText\n',
               TextStyle(
@@ -446,7 +515,7 @@ class TimeSeriesChart extends StatelessWidget {
   }
 
   bool _isPointCritical(double value) {
-    final threshold = warningThreshold;
+    final threshold = criticalThreshold ?? warningThreshold;
     if (threshold == null) return false;
     return switch (thresholdDirection) {
       ThresholdDirection.below => value < threshold,
@@ -460,6 +529,15 @@ class TimeSeriesChart extends StatelessWidget {
     final hour = dateTime.hour.toString().padLeft(2, '0');
     final minute = dateTime.minute.toString().padLeft(2, '0');
     return '$hour:$minute';
+  }
+
+  /// Epoch milisaniye değerini canlı mod için `HH:mm:ss` formatına dönüştürür.
+  static String formatEpochToHourMinuteSecond(double epochMs) {
+    final dateTime = DateTime.fromMillisecondsSinceEpoch(epochMs.round());
+    final hour = dateTime.hour.toString().padLeft(2, '0');
+    final minute = dateTime.minute.toString().padLeft(2, '0');
+    final second = dateTime.second.toString().padLeft(2, '0');
+    return '$hour:$minute:$second';
   }
 }
 

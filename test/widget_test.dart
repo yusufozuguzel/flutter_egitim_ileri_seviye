@@ -4,62 +4,105 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_egitim_ileri_seviye/data/mock_sensor_data.dart';
 import 'package:flutter_egitim_ileri_seviye/main.dart';
 import 'package:flutter_egitim_ileri_seviye/models/sensor_models.dart';
+import 'package:flutter_egitim_ileri_seviye/services/live_sensor_stream.dart';
 
 void main() {
-  test('Mock veriler KUYU-01 kritik eşik ihlallerini ve istatistikleri içerir', () {
-    final devices = MockSensorData.getDevices(
-      referenceTime: DateTime(2026, 12, 6, 18, 0),
-    );
+  test(
+    'Canlı stream 60 saniyelik kayan pencereyi korur ve Normal/Uyarı/Kritik geçişlerini üretir',
+    () {
+      final baseTime = DateTime(2026, 12, 18, 12, 0, 0);
+      final service = LiveSensorStreamService(
+        initialDevices: MockSensorData.getDevices(referenceTime: baseTime),
+        autoStart: false,
+      );
+      addTearDown(service.dispose);
 
-    expect(devices.length, greaterThanOrEqualTo(2));
+      // 1) KUYU-01 başlangıçta kritik durumda, KUYU-02 normal durumda.
+      final initialKuyu1 =
+          service.currentDevices.firstWhere((d) => d.id == 'KUYU-01');
+      final initialKuyu2 =
+          service.currentDevices.firstWhere((d) => d.id == 'KUYU-02');
+      expect(initialKuyu1.overallStatus, WellStatus.critical);
+      expect(initialKuyu2.overallStatus, WellStatus.normal);
 
-    final kuyu01 = devices.firstWhere((d) => d.id == 'KUYU-01');
-    final kuyu02 = devices.firstWhere((d) => d.id == 'KUYU-02');
+      // 2) Normal senaryoya geçip 15 saniye ilerletince durum Normal'e dönmelidir.
+      service.setScenario('KUYU-01', SimulationScenario.normal);
+      var currentTime = baseTime;
+      for (var i = 0; i < 15; i++) {
+        currentTime = currentTime.add(const Duration(seconds: 1));
+        service.tickNow(timestamp: currentTime);
+      }
 
-    expect(kuyu01.isWaterLevelCritical, isTrue);
-    expect(kuyu01.isCurrentCritical, isTrue);
-    expect(kuyu01.hasWarning, isTrue);
+      var kuyu1 = service.currentDevices.firstWhere((d) => d.id == 'KUYU-01');
+      expect(kuyu1.overallStatus, WellStatus.normal);
 
-    expect(kuyu02.hasWarning, isFalse);
+      // 60 saniyelik kayan pencere sınırı korunmalıdır.
+      final span = kuyu1.liveWaterLevelData.last.timestamp
+          .difference(kuyu1.liveWaterLevelData.first.timestamp);
+      expect(span.inSeconds, lessThanOrEqualTo(60));
 
-    final stats = SeriesStats.fromPoints(kuyu01.waterLevelData);
-    expect(stats, isNotNull);
-    expect(stats!.min, lessThan(kuyu01.waterWarningThreshold));
-    expect(stats.max, greaterThan(stats.average));
-  });
+      // 3) Uyarı senaryosuna geçince durum Uyarı olmalıdır.
+      service.setScenario('KUYU-01', SimulationScenario.warning);
+      for (var i = 0; i < 15; i++) {
+        currentTime = currentTime.add(const Duration(seconds: 1));
+        service.tickNow(timestamp: currentTime);
+      }
+      kuyu1 = service.currentDevices.firstWhere((d) => d.id == 'KUYU-01');
+      expect(kuyu1.overallStatus, WellStatus.warning);
 
-  testWidgets('Ana panel ve detay ekranı akışı hatasız çalışır', (
+      // 4) Kritik senaryoya geçince durum Kritik olmalıdır.
+      service.setScenario('KUYU-01', SimulationScenario.critical);
+      for (var i = 0; i < 15; i++) {
+        currentTime = currentTime.add(const Duration(seconds: 1));
+        service.tickNow(timestamp: currentTime);
+      }
+      kuyu1 = service.currentDevices.firstWhere((d) => d.id == 'KUYU-01');
+      expect(kuyu1.overallStatus, WellStatus.critical);
+    },
+  );
+
+  testWidgets('Canlı ana panel ve 60 sn detay ekranı akışı hatasız çalışır', (
     WidgetTester tester,
   ) async {
-    await tester.pumpWidget(const SmartWellMonitorApp());
+    final baseTime = DateTime(2026, 12, 18, 12, 0, 0);
+    final service = LiveSensorStreamService(
+      initialDevices: MockSensorData.getDevices(referenceTime: baseTime),
+      autoStart: false,
+    );
+    addTearDown(service.dispose);
+
+    await tester.pumpWidget(SmartWellMonitorApp(liveService: service));
     await tester.pumpAndSettle();
 
-    // Ana panelde her iki kuyu kartı da görünmelidir.
+    // Ana panelde her iki kuyu ve 3 durum sayacı görünmelidir.
     expect(find.text('KUYU-01'), findsOneWidget);
     expect(find.text('KUYU-02'), findsOneWidget);
-    expect(find.text('Kritik Uyarı'), findsWidgets);
+    expect(find.text('Normal'), findsWidgets);
+    expect(find.text('Uyarı'), findsWidgets);
+    expect(find.text('Kritik'), findsWidgets);
 
-    // KUYU-01 kartına dokunarak detay ekranına geçiş yap.
+    // KUYU-01 kartına dokunarak canlı detay ekranına geç.
     await tester.tap(find.text('KUYU-01'));
     await tester.pumpAndSettle();
 
-    // Detay ekranında zaman filtresi ve ilk grafik kartı görünmelidir.
-    expect(find.text('Son 6 Saat'), findsOneWidget);
-    expect(find.text('Son 12 Saat'), findsOneWidget);
+    // Durum göstergesi, Canlı (60 sn) filtresi ve ilk grafik görünmelidir.
+    expect(find.text('Canlı (60 sn)'), findsOneWidget);
+    expect(find.text('6 Saat'), findsOneWidget);
+    expect(find.text('12 Saat'), findsOneWidget);
     expect(find.text('Tümü'), findsOneWidget);
+    expect(find.text('Canlı Simülasyon Senaryosu'), findsOneWidget);
     expect(find.text('Yeraltı Su Seviyesi'), findsOneWidget);
-    expect(find.text('Min'), findsWidgets);
-    expect(find.text('Ortalama'), findsWidgets);
-    expect(find.text('Max'), findsWidgets);
 
-    // Zaman filtresini değiştir ve grafiğin hatasız güncellendiğini doğrula.
-    await tester.tap(find.text('Son 6 Saat'));
+    // Canlı veri akışından yeni saniye paketi gönderildiğinde UI güncellenir.
+    service.tickNow(timestamp: baseTime.add(const Duration(seconds: 1)));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Tümü'));
+    // Geçmiş sekmeye geçişin ve aşağı kaydırmanın hatasız çalıştığını doğrula.
+    await tester.tap(find.text('6 Saat'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Canlı (60 sn)'));
     await tester.pumpAndSettle();
 
-    // Aşağı kaydırarak ikinci metrik kartını (Pompa Motor Akımı) doğrula.
     await tester.scrollUntilVisible(
       find.text('Pompa Motor Akımı'),
       300,
