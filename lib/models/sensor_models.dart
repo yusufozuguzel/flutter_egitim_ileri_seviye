@@ -14,10 +14,52 @@ enum WellStatus {
   final String label;
 }
 
+/// Dalgıç pompanın çalışma durumu (Onur'un MQTT `kuyu/1/pompa/durum`
+/// payload sözleşmesiyle birebir uyumlu: `acik` / `kapali`).
+enum PumpState {
+  acik('Açık', 'acik'),
+  kapali('Kapalı', 'kapali');
+
+  const PumpState(this.label, this.wireValue);
+
+  final String label;
+
+  /// Sunucu ve MQTT payload'ında kullanılan ham değer (`acik` / `kapali`).
+  final String wireValue;
+
+  static PumpState fromWire(String? raw) {
+    final normalized = (raw ?? '').trim().toLowerCase();
+    return normalized == 'kapali' ? PumpState.kapali : PumpState.acik;
+  }
+}
+
+/// Alarm ekranı ve olay günlüğü için tek bir alarm veya pompa komutu kaydı.
+class AlarmEvent {
+  const AlarmEvent({
+    required this.id,
+    required this.wellId,
+    required this.wellName,
+    required this.title,
+    required this.description,
+    required this.severity,
+    required this.timestamp,
+    this.isActionLog = false,
+  });
+
+  final String id;
+  final String wellId;
+  final String wellName;
+  final String title;
+  final String description;
+  final WellStatus severity;
+  final DateTime timestamp;
+
+  /// `true` ise kullanıcı tarafından verilen "Pompa Durduruldu/Başlatıldı"
+  /// gibi bir işlem kaydını gösterir.
+  final bool isActionLog;
+}
+
 /// Tek bir sensör ölçümünü temsil eden değişmez (immutable) zaman serisi noktası.
-///
-/// İleride MQTT / WebSocket üzerinden gelen canlı paketler doğrudan
-/// [SensorPoint] nesnelerine dönüştürülerek mevcut listelere eklenebilir.
 class SensorPoint {
   const SensorPoint({
     required this.timestamp,
@@ -71,6 +113,7 @@ class SeriesStats {
 class WellDevice {
   const WellDevice({
     required this.id,
+    required this.deviceId,
     required this.name,
     required this.location,
     required this.waterLevelData,
@@ -81,10 +124,16 @@ class WellDevice {
     required this.waterCriticalThreshold,
     required this.currentWarningThreshold,
     required this.currentCriticalThreshold,
+    this.latestFlowRate = 0.0,
+    this.pumpState = PumpState.acik,
+    this.waterUnit = 'm',
   });
 
-  /// Benzersiz cihaz kodu (örn. `KUYU-01`).
+  /// Benzersiz kuyu kodu (örn. `KUYU-01`).
   final String id;
+
+  /// Donanım/ESP32 cihaz kimliği (örn. `esp32_kuyu_01`).
+  final String deviceId;
 
   /// Ekranda gösterilecek açıklayıcı cihaz adı.
   final String name;
@@ -115,6 +164,17 @@ class WellDevice {
 
   /// Kritik üst pompa akımı eşiği (A) — bu değerin üstü [WellStatus.critical].
   final double currentCriticalThreshold;
+
+  /// Anlık su debisi (L/dk — Onur'un JSON'undaki `debi` alanı).
+  final double latestFlowRate;
+
+  /// Pompanın güncel çalışma durumu (`acik` / `kapali`).
+  final PumpState pumpState;
+
+  /// Su seviyesi birimi (`m` veya Onur'un FastAPI sensörü için `%`).
+  final String waterUnit;
+
+  bool get isPumpRunning => pumpState == PumpState.acik;
 
   /// En güncel su seviyesi ölçüm noktası (canlı akış öncelikli).
   SensorPoint? get latestWaterLevelPoint {
@@ -167,24 +227,113 @@ class WellDevice {
     return WellStatus.values[worstIndex];
   }
 
-  /// Anlık su seviyesi kritik eşiğin altında mı?
+  /// Alarm ekranı için insan tarafından okunabilir kısa alarm nedeni.
+  String get alarmReasonSummary {
+    final reasons = <String>[];
+    if (waterStatus == WellStatus.critical) {
+      reasons.add(
+        'Su seviyesi (${latestWaterLevel.toStringAsFixed(2)} $waterUnit) kritik eşiğin '
+        '(${waterCriticalThreshold.toStringAsFixed(1)} $waterUnit) altında',
+      );
+    } else if (waterStatus == WellStatus.warning) {
+      reasons.add(
+        'Su seviyesi (${latestWaterLevel.toStringAsFixed(2)} $waterUnit) uyarı eşiğinin '
+        '(${waterWarningThreshold.toStringAsFixed(1)} $waterUnit) altında',
+      );
+    }
+
+    if (currentStatus == WellStatus.critical) {
+      reasons.add(
+        'Pompa akımı (${latestCurrent.toStringAsFixed(2)} A) kritik eşiğin '
+        '(${currentCriticalThreshold.toStringAsFixed(1)} A) üstünde',
+      );
+    } else if (currentStatus == WellStatus.warning) {
+      reasons.add(
+        'Pompa akımı (${latestCurrent.toStringAsFixed(2)} A) uyarı eşiğinin '
+        '(${currentWarningThreshold.toStringAsFixed(1)} A) üstünde',
+      );
+    }
+
+    if (reasons.isEmpty) {
+      return 'Tüm sensör değerleri güvenli sınırlar içinde.';
+    }
+    return reasons.join(' • ');
+  }
+
   bool get isWaterLevelCritical => waterStatus == WellStatus.critical;
-
-  /// Anlık pompa akımı kritik eşiğin üstünde mi?
   bool get isCurrentCritical => currentStatus == WellStatus.critical;
-
-  /// Herhangi bir metrikte Uyarı veya Kritik durum var mı?
   bool get hasWarning => overallStatus != WellStatus.normal;
 
-  /// Canlı akışta her saniye yeni anlık kopya (immutable snapshot) üretmek için.
+  /// REST API (`GET /api/wells`) JSON çıktısından [WellDevice] oluşturur.
+  factory WellDevice.fromApiJson(Map<String, dynamic> json) {
+    final historyRaw = (json['history'] as List<dynamic>? ?? const []);
+    final liveRaw = (json['live'] as List<dynamic>? ?? const []);
+
+    final historyWater = <SensorPoint>[];
+    final historyCurrent = <SensorPoint>[];
+    for (final item in historyRaw) {
+      final map = item as Map<String, dynamic>;
+      final ts = DateTime.parse(map['timestamp'] as String).toLocal();
+      historyWater.add(
+        SensorPoint(timestamp: ts, value: (map['seviye'] as num).toDouble()),
+      );
+      historyCurrent.add(
+        SensorPoint(timestamp: ts, value: (map['akim'] as num).toDouble()),
+      );
+    }
+
+    final liveWater = <SensorPoint>[];
+    final liveCurrent = <SensorPoint>[];
+    var lastDebi = 0.0;
+    for (final item in liveRaw) {
+      final map = item as Map<String, dynamic>;
+      final ts = DateTime.parse(map['timestamp'] as String).toLocal();
+      liveWater.add(
+        SensorPoint(timestamp: ts, value: (map['seviye'] as num).toDouble()),
+      );
+      liveCurrent.add(
+        SensorPoint(timestamp: ts, value: (map['akim'] as num).toDouble()),
+      );
+      if (map['debi'] is num) {
+        lastDebi = (map['debi'] as num).toDouble();
+      }
+    }
+
+    return WellDevice(
+      id: json['well_id'] as String,
+      deviceId: (json['device_id'] as String?) ?? 'esp32_unknown',
+      name: json['name'] as String,
+      location: json['location'] as String,
+      waterLevelData: historyWater,
+      currentData: historyCurrent,
+      liveWaterLevelData: liveWater,
+      liveCurrentData: liveCurrent,
+      waterWarningThreshold:
+          (json['water_warning_threshold'] as num).toDouble(),
+      waterCriticalThreshold:
+          (json['water_critical_threshold'] as num).toDouble(),
+      currentWarningThreshold:
+          (json['current_warning_threshold'] as num).toDouble(),
+      currentCriticalThreshold:
+          (json['current_critical_threshold'] as num).toDouble(),
+      latestFlowRate: lastDebi,
+      pumpState: PumpState.fromWire(json['pompa_durum'] as String?),
+    );
+  }
+
   WellDevice copyWith({
+    String? deviceId,
     List<SensorPoint>? waterLevelData,
     List<SensorPoint>? currentData,
     List<SensorPoint>? liveWaterLevelData,
     List<SensorPoint>? liveCurrentData,
+    double? latestFlowRate,
+    PumpState? pumpState,
+    String? waterUnit,
   }) {
     return WellDevice(
       id: id,
+      deviceId: deviceId ?? this.deviceId,
       name: name,
       location: location,
       waterLevelData: waterLevelData ?? this.waterLevelData,
@@ -195,6 +344,9 @@ class WellDevice {
       waterCriticalThreshold: waterCriticalThreshold,
       currentWarningThreshold: currentWarningThreshold,
       currentCriticalThreshold: currentCriticalThreshold,
+      latestFlowRate: latestFlowRate ?? this.latestFlowRate,
+      pumpState: pumpState ?? this.pumpState,
+      waterUnit: waterUnit ?? this.waterUnit,
     );
   }
 }

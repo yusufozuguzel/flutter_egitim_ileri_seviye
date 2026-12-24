@@ -2,20 +2,15 @@ import 'dart:math' as math;
 
 import '../models/sensor_models.dart';
 
-/// Geliştirme ve sunum aşaması için gerçekçi sahte (mock) kuyu verileri üretir.
-///
-/// Hem uzun vadeli 18 saatlik geçmiş veriyi hem de uygulamanın açılır açılmaz
-/// dolu başlaması için son 60 saniyelik başlangıç canlı penceresini hazırlar.
+/// Sunucu çevrimdışıyken veya test ortamında kullanılan başlangıç mock verisi.
 class MockSensorData {
   const MockSensorData._();
 
   /// Canlı grafikte tutulan kayan pencere uzunluğu (60 saniye).
   static const int liveWindowSeconds = 60;
 
-  /// Başlangıç kuyu listesini döndürür.
   static List<WellDevice> getDevices({DateTime? referenceTime}) {
     final rawNow = referenceTime ?? DateTime.now();
-    // Canlı veri saniye bazlı aktığı için milisaniyeyi sıfırlıyoruz.
     final now = DateTime(
       rawNow.year,
       rawNow.month,
@@ -31,11 +26,6 @@ class MockSensorData {
     ];
   }
 
-  /// KUYU-01: Sulama yoğunluğuna göre Normal -> Uyarı -> Kritik geçişlerinin
-  /// gözlemlenebildiği riskli kuyu senaryosu.
-  ///
-  /// - Su Seviyesi: Uyarı < 13.5 m, Kritik < 12.0 m
-  /// - Pompa Akımı: Uyarı > 17.0 A, Kritik > 18.5 A
   static WellDevice _buildKuyu01(DateTime now) {
     const minutesAgo = <int>[
       1080, 1020, 960, 900, 840, 780,
@@ -58,15 +48,12 @@ class MockSensorData {
       19.5, 19.9, 20.4, 20.2, 19.8, 19.4, 19.1,
     ];
 
-    // Son 60 saniye için başlangıç canlı penceresi:
-    // 14.4 m'den (Normal) başlayıp Uyarı (13.5 m) ve Kritik (12.0 m)
-    // eşiklerinin altına inen gerçekçi bir başlangıç eğrisi üretir.
     final liveWater = <SensorPoint>[];
     final liveCurrent = <SensorPoint>[];
 
     for (var s = liveWindowSeconds; s >= 0; s--) {
       final ts = now.subtract(Duration(seconds: s));
-      final progress = (liveWindowSeconds - s) / liveWindowSeconds; // 0.0 -> 1.0
+      final progress = (liveWindowSeconds - s) / liveWindowSeconds;
 
       final water = 14.4 - 3.3 * progress + 0.14 * math.sin(progress * math.pi * 6);
       final current = 15.6 + 3.5 * progress + 0.18 * math.cos(progress * math.pi * 5);
@@ -79,6 +66,7 @@ class MockSensorData {
 
     return WellDevice(
       id: 'KUYU-01',
+      deviceId: 'esp32_kuyu_01',
       name: 'Kuzey Parsel Dalgıç Pompa',
       location: 'Karapınar / 14. Blok Tarım Alanı',
       waterWarningThreshold: 13.5,
@@ -89,14 +77,11 @@ class MockSensorData {
       currentData: _buildSeries(now, minutesAgo, currentValues),
       liveWaterLevelData: liveWater,
       liveCurrentData: liveCurrent,
+      latestFlowRate: 12.4,
+      pumpState: PumpState.acik,
     );
   }
 
-  /// KUYU-02: Dengeli akifer beslenmesi sayesinde güvenli (Normal) bölgede
-  /// çalışan kuyu senaryosu.
-  ///
-  /// - Su Seviyesi: Uyarı < 15.5 m, Kritik < 14.0 m
-  /// - Pompa Akımı: Uyarı > 16.0 A, Kritik > 17.5 A
   static WellDevice _buildKuyu02(DateTime now) {
     final waterPoints = <SensorPoint>[];
     final currentPoints = <SensorPoint>[];
@@ -144,6 +129,7 @@ class MockSensorData {
 
     return WellDevice(
       id: 'KUYU-02',
+      deviceId: 'esp32_kuyu_02',
       name: 'Güney Parsel Ana Kuyu',
       location: 'Çumra / 7. Blok Damla Sulama Hattı',
       waterWarningThreshold: 15.5,
@@ -154,6 +140,8 @@ class MockSensorData {
       currentData: currentPoints,
       liveWaterLevelData: liveWater,
       liveCurrentData: liveCurrent,
+      latestFlowRate: 18.4,
+      pumpState: PumpState.acik,
     );
   }
 

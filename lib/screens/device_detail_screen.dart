@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 
 import '../models/sensor_models.dart';
 import '../services/live_sensor_stream.dart';
+import '../widgets/pump_stop_confirm_dialog.dart';
 import '../widgets/status_indicator_bar.dart';
 import '../widgets/time_series_chart.dart';
+import 'alarms_screen.dart';
 
 /// Detay ekranındaki zaman aralığı filtresi seçenekleri.
 enum TimeRangeFilter {
@@ -23,8 +25,8 @@ enum TimeRangeFilter {
 }
 
 /// Seçilen kuyunun canlı (60 sn kayan) veya geçmiş zaman serilerini,
-/// 3 kademeli durum göstergesini (`Normal / Uyarı / Kritik`) ve eşik çizgilerini
-/// `StreamBuilder` ile gerçek zamanlı gösteren detay ekranı.
+/// 3 kademeli durum göstergesini (`Normal / Uyarı / Kritik`), eşik çizgilerini
+/// ve uzaktan **"Pompayı Durdur / Başlat"** kontrolünü sunan detay ekranı.
 class DeviceDetailScreen extends StatefulWidget {
   const DeviceDetailScreen({
     super.key,
@@ -42,7 +44,6 @@ class DeviceDetailScreen extends StatefulWidget {
 class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
   TimeRangeFilter _selectedRange = TimeRangeFilter.live60Seconds;
 
-  /// Geçmiş veriyi seçili saat aralığına göre filtreler.
   List<SensorPoint> _filterHistoricalPoints(
     List<SensorPoint> points,
     DateTime? anchorTime,
@@ -58,6 +59,47 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
     return points
         .where((point) => !point.timestamp.isBefore(cutoff))
         .toList(growable: false);
+  }
+
+  Future<void> _handlePumpStop(WellDevice device) async {
+    final confirmed = await showPumpStopConfirmDialog(
+      context,
+      device: device,
+      liveService: widget.liveService,
+    );
+    if (!confirmed || !mounted) return;
+
+    final error =
+        await widget.liveService.sendPumpCommand(device.id, stop: true);
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          error ?? '${device.id} pompası durduruldu (komut: "durdur").',
+        ),
+        backgroundColor: error != null
+            ? Theme.of(context).colorScheme.error
+            : const Color(0xFF16A34A),
+      ),
+    );
+  }
+
+  Future<void> _handlePumpStart(WellDevice device) async {
+    final error =
+        await widget.liveService.sendPumpCommand(device.id, stop: false);
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          error ?? '${device.id} pompası yeniden başlatıldı (komut: "baslat").',
+        ),
+        backgroundColor: error != null
+            ? Theme.of(context).colorScheme.error
+            : Theme.of(context).colorScheme.primary,
+      ),
+    );
   }
 
   @override
@@ -78,6 +120,7 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
         final isLiveMode = _selectedRange.isLive;
         final isRunning = widget.liveService.isRunning;
         final activeScenario = widget.liveService.scenarioFor(device.id);
+        final activeAlarmCount = widget.liveService.activeAlarmCount;
 
         final waterPoints = isLiveMode
             ? device.liveWaterLevelData
@@ -96,8 +139,6 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
                     : device.currentData.last.timestamp,
               );
 
-        // Su seviyesi ve pompa akımı çizgi renkleri anlık duruma göre
-        // (Normal: Yeşil / Uyarı: Turuncu / Kritik: Kırmızı) dinamik değişir.
         final waterColor = WellStatusStyle.colorFor(
           device.waterStatus,
           colorScheme,
@@ -123,7 +164,7 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
               children: [
                 Text(device.name),
                 Text(
-                  '${device.id} • ${device.location}',
+                  '${device.id} • ${device.deviceId} • ${device.location}',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: colorScheme.onSurfaceVariant,
                   ),
@@ -131,6 +172,22 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
               ],
             ),
             actions: [
+              IconButton(
+                tooltip: 'Alarmlar',
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) =>
+                          AlarmsScreen(liveService: widget.liveService),
+                    ),
+                  );
+                },
+                icon: Badge.count(
+                  count: activeAlarmCount,
+                  isLabelVisible: activeAlarmCount > 0,
+                  child: const Icon(Icons.notifications_outlined),
+                ),
+              ),
               IconButton(
                 tooltip: isRunning ? 'Canlı akışı duraklat' : 'Canlı akışı başlat',
                 onPressed: widget.liveService.toggleRunning,
@@ -152,6 +209,15 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
                 subtitle:
                     '${WellStatusStyle.summaryFor(device.overallStatus)} • Son veri: $lastTimeText',
                 isLive: isRunning,
+              ),
+              const SizedBox(height: 12),
+
+              // Pompa Kontrol & Debi Kartı ("Pompayı Durdur" onay akışına bağlı)
+              _PumpControlCard(
+                device: device,
+                sourceLabel: widget.liveService.mode.label,
+                onStopPump: () => _handlePumpStop(device),
+                onStartPump: () => _handlePumpStart(device),
               ),
               const SizedBox(height: 14),
 
@@ -178,8 +244,10 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
                 },
               ),
 
-              // Canlı moddayken demo ve test için senaryo kontrol çubuğu
-              if (isLiveMode) ...[
+              // Canlı modda API/WS veya Yerel Demo senaryo kontrol çubuğu
+              if (isLiveMode &&
+                  widget.liveService.mode != DataSourceMode.mqtt &&
+                  widget.liveService.mode != DataSourceMode.kuyuAkilFastApi) ...[
                 const SizedBox(height: 12),
                 _ScenarioControlCard(
                   activeScenario: activeScenario,
@@ -195,13 +263,15 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
               ],
               const SizedBox(height: 16),
 
-              // 1. Kart: Yeraltı Su Seviyesi (m)
+              // 1. Kart: Yeraltı Su Seviyesi
               _MetricChartCard(
                 title: 'Yeraltı Su Seviyesi',
                 subtitle: isLiveMode
-                    ? 'Son 60 saniye canlı akış (1 sn aralıkla kayar)'
+                    ? (widget.liveService.mode == DataSourceMode.kuyuAkilFastApi
+                        ? 'KUYU-AKIL FastAPI canlı sensör verisi (2 sn yenileme)'
+                        : 'Son 60 saniye canlı akış (1 sn aralıkla kayar)')
                     : 'Kuyu içi statik/dinamik su yüksekliği',
-                unit: 'm',
+                unit: device.waterUnit,
                 icon: Icons.water_drop_outlined,
                 accentColor: waterColor,
                 status: device.waterStatus,
@@ -211,17 +281,19 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
                 criticalThreshold: device.waterCriticalThreshold,
                 thresholdDirection: ThresholdDirection.below,
                 warningLabel:
-                    'Uyarı: ${device.waterWarningThreshold.toStringAsFixed(1)} m',
+                    'Uyarı: ${device.waterWarningThreshold.toStringAsFixed(1)} ${device.waterUnit}',
                 criticalLabel:
-                    'Kritik: ${device.waterCriticalThreshold.toStringAsFixed(1)} m',
-                isLiveMode: isLiveMode,
+                    'Kritik: ${device.waterCriticalThreshold.toStringAsFixed(1)} ${device.waterUnit}',
+                isLiveMode: isLiveMode &&
+                    widget.liveService.mode != DataSourceMode.kuyuAkilFastApi,
+                showSeconds: isLiveMode,
                 liveWindowDuration: widget.liveService.windowDuration,
                 statusNote: switch (device.waterStatus) {
                   WellStatus.normal => null,
                   WellStatus.warning =>
-                    'Su seviyesi uyarı eşiğinin (${device.waterWarningThreshold.toStringAsFixed(1)} m) altında',
+                    'Su seviyesi uyarı eşiğinin (${device.waterWarningThreshold.toStringAsFixed(1)} ${device.waterUnit}) altında',
                   WellStatus.critical =>
-                    'Kuru çalışma riski! Kritik eşiğin (${device.waterCriticalThreshold.toStringAsFixed(1)} m) altında',
+                    'Kuru çalışma riski! Kritik eşiğin (${device.waterCriticalThreshold.toStringAsFixed(1)} ${device.waterUnit}) altında',
                 },
               ),
               const SizedBox(height: 16),
@@ -230,7 +302,9 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
               _MetricChartCard(
                 title: 'Pompa Motor Akımı',
                 subtitle: isLiveMode
-                    ? 'Son 60 saniye canlı faz akımı takibi'
+                    ? (widget.liveService.mode == DataSourceMode.kuyuAkilFastApi
+                        ? 'KUYU-AKIL FastAPI canlı faz akımı (2 sn yenileme)'
+                        : 'Son 60 saniye canlı faz akımı takibi')
                     : 'Dalgıç pompa faz akımı geçmişi',
                 unit: 'A',
                 icon: Icons.electric_bolt_outlined,
@@ -245,7 +319,9 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
                     'Uyarı: ${device.currentWarningThreshold.toStringAsFixed(1)} A',
                 criticalLabel:
                     'Kritik: ${device.currentCriticalThreshold.toStringAsFixed(1)} A',
-                isLiveMode: isLiveMode,
+                isLiveMode: isLiveMode &&
+                    widget.liveService.mode != DataSourceMode.kuyuAkilFastApi,
+                showSeconds: isLiveMode,
                 liveWindowDuration: widget.liveService.windowDuration,
                 statusNote: switch (device.currentStatus) {
                   WellStatus.normal => null,
@@ -259,6 +335,90 @@ class _DeviceDetailScreenState extends State<DeviceDetailScreen> {
           ),
         );
       },
+    );
+  }
+}
+
+class _PumpControlCard extends StatelessWidget {
+  const _PumpControlCard({
+    required this.device,
+    required this.sourceLabel,
+    required this.onStopPump,
+    required this.onStartPump,
+  });
+
+  final WellDevice device;
+  final String sourceLabel;
+  final VoidCallback onStopPump;
+  final VoidCallback onStartPump;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final isRunning = device.isPumpRunning;
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: (isRunning ? colorScheme.primary : colorScheme.outline)
+                    .withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(
+                isRunning ? Icons.power_rounded : Icons.power_off_rounded,
+                color: isRunning
+                    ? colorScheme.primary
+                    : colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Pompa: ${device.pumpState.label}',
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'Debi: ${device.latestFlowRate.toStringAsFixed(1)} L/dk • $sourceLabel',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            if (isRunning)
+              FilledButton.icon(
+                onPressed: onStopPump,
+                style: FilledButton.styleFrom(
+                  backgroundColor: colorScheme.error,
+                  foregroundColor: colorScheme.onError,
+                ),
+                icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                label: const Text('Pompayı Durdur'),
+              )
+            else
+              FilledButton.tonalIcon(
+                onPressed: onStartPump,
+                icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                label: const Text('Pompayı Başlat'),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -354,6 +514,7 @@ class _MetricChartCard extends StatelessWidget {
     required this.warningLabel,
     required this.criticalLabel,
     required this.isLiveMode,
+    required this.showSeconds,
     required this.liveWindowDuration,
     required this.statusNote,
   });
@@ -372,6 +533,7 @@ class _MetricChartCard extends StatelessWidget {
   final String warningLabel;
   final String criticalLabel;
   final bool isLiveMode;
+  final bool showSeconds;
   final Duration liveWindowDuration;
   final String? statusNote;
 
@@ -396,7 +558,6 @@ class _MetricChartCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // Kart başlığı, durum rozeti ve anlık değer
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -494,7 +655,6 @@ class _MetricChartCard extends StatelessWidget {
 
             const SizedBox(height: 14),
 
-            // Seçili pencereye ait Min / Ortalama / Max kutucukları
             Row(
               children: [
                 Expanded(
@@ -528,7 +688,6 @@ class _MetricChartCard extends StatelessWidget {
             ),
             const SizedBox(height: 18),
 
-            // Tam boyutlu interaktif zaman serisi grafiği (canlıda 60 sn kayar)
             SizedBox(
               height: 225,
               child: TimeSeriesChart(
@@ -542,7 +701,7 @@ class _MetricChartCard extends StatelessWidget {
                 warningThresholdLabel: warningLabel,
                 criticalThresholdLabel: criticalLabel,
                 fixedWindowDuration: isLiveMode ? liveWindowDuration : null,
-                showSeconds: isLiveMode,
+                showSeconds: showSeconds,
               ),
             ),
             const SizedBox(height: 10),

@@ -2,12 +2,15 @@ import 'package:flutter/material.dart';
 
 import '../models/sensor_models.dart';
 import '../services/live_sensor_stream.dart';
+import '../widgets/connection_settings_sheet.dart';
+import '../widgets/pump_stop_confirm_dialog.dart';
 import '../widgets/status_indicator_bar.dart';
 import '../widgets/time_series_chart.dart';
+import 'alarms_screen.dart';
 import 'device_detail_screen.dart';
 
-/// Kuyu ve pompa istasyonlarını canlı akan (`StreamBuilder`) özet kartlar
-/// halinde listeleyen ana panel ekranı.
+/// Kuyu ve pompa istasyonlarını canlı akan (`StreamBuilder`) özet kartlar,
+/// bağlantı durumu ve aktif alarm uyarı kartıyla listeleyen ana panel ekranı.
 class DashboardScreen extends StatelessWidget {
   const DashboardScreen({
     super.key,
@@ -19,6 +22,32 @@ class DashboardScreen extends StatelessWidget {
   final LiveSensorStreamService liveService;
   final bool isDarkMode;
   final VoidCallback onToggleTheme;
+
+  Future<void> _confirmAndStopPump(
+    BuildContext context,
+    WellDevice device,
+  ) async {
+    final confirmed = await showPumpStopConfirmDialog(
+      context,
+      device: device,
+      liveService: liveService,
+    );
+    if (!confirmed || !context.mounted) return;
+
+    final error = await liveService.sendPumpCommand(device.id, stop: true);
+    if (!context.mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          error ?? '${device.id} pompası için DURDUR komutu iletildi.',
+        ),
+        backgroundColor: error != null
+            ? Theme.of(context).colorScheme.error
+            : const Color(0xFF16A34A),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -39,6 +68,10 @@ class DashboardScreen extends StatelessWidget {
         final criticalCount =
             devices.where((d) => d.overallStatus == WellStatus.critical).length;
 
+        final activeAlarms = devices
+            .where((d) => d.overallStatus != WellStatus.normal)
+            .toList(growable: false);
+
         return Scaffold(
           appBar: AppBar(
             title: Column(
@@ -46,9 +79,7 @@ class DashboardScreen extends StatelessWidget {
               children: [
                 const Text('Akıllı Yeraltı Suyu İzleme'),
                 Text(
-                  isRunning
-                      ? 'Canlı Telemetri • 1 sn akış aktif'
-                      : 'Canlı Telemetri • Duraklatıldı',
+                  '${liveService.mode.label} • ${liveService.connectionStatus.label}',
                   style: theme.textTheme.bodySmall?.copyWith(
                     color: colorScheme.onSurfaceVariant,
                   ),
@@ -56,6 +87,30 @@ class DashboardScreen extends StatelessWidget {
               ],
             ),
             actions: [
+              // Alarmlar ekranı kısayolu (aktif alarm sayısı rozetiyle)
+              IconButton(
+                tooltip: 'Alarmlar ve Pompa Koruma',
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => AlarmsScreen(liveService: liveService),
+                    ),
+                  );
+                },
+                icon: Badge.count(
+                  count: activeAlarms.length,
+                  isLabelVisible: activeAlarms.isNotEmpty,
+                  child: const Icon(Icons.notifications_outlined),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Veri Kaynağı & Bağlantı Ayarları',
+                onPressed: () => showConnectionSettingsSheet(
+                  context,
+                  liveService: liveService,
+                ),
+                icon: const Icon(Icons.settings_input_antenna_rounded),
+              ),
               IconButton(
                 tooltip: isRunning ? 'Canlı akışı duraklat' : 'Canlı akışı başlat',
                 onPressed: liveService.toggleRunning,
@@ -77,42 +132,79 @@ class DashboardScreen extends StatelessWidget {
               const SizedBox(width: 4),
             ],
           ),
-          body: ListView.separated(
+          body: ListView(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
-            itemCount: devices.length + 1,
-            separatorBuilder: (_, _) => const SizedBox(height: 14),
-            itemBuilder: (context, index) {
-              if (index == 0) {
-                return _SystemSummaryBanner(
-                  normalCount: normalCount,
-                  warningCount: warningCount,
-                  criticalCount: criticalCount,
-                );
-              }
+            children: [
+              // Canlı bağlantı durumu şeridi (dokununca API/WS <-> MQTT ayarları açılır)
+              _ConnectionBanner(
+                mode: liveService.mode,
+                status: liveService.connectionStatus,
+                message: liveService.connectionMessage,
+                onTap: () => showConnectionSettingsSheet(
+                  context,
+                  liveService: liveService,
+                ),
+              ),
+              const SizedBox(height: 12),
 
-              final device = devices[index - 1];
-              return _WellSummaryCard(
-                device: device,
-                liveWindowDuration: liveService.windowDuration,
-                isRunning: isRunning,
-                onTap: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => DeviceDetailScreen(
-                        deviceId: device.id,
-                        liveService: liveService,
+              // Eşik aşıldığında öne çıkan aktif alarm uyarı kartı
+              if (activeAlarms.isNotEmpty) ...[
+                _UrgentAlarmBanner(
+                  alarmWell: activeAlarms.first,
+                  totalAlarmCount: activeAlarms.length,
+                  onOpenAlarms: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => AlarmsScreen(liveService: liveService),
                       ),
-                    ),
-                  );
-                },
-              );
-            },
+                    );
+                  },
+                  onStopPump: activeAlarms.first.isPumpRunning
+                      ? () => _confirmAndStopPump(context, activeAlarms.first)
+                      : null,
+                ),
+                const SizedBox(height: 12),
+              ],
+
+              // Normal / Uyarı / Kritik özet sayaçları
+              _SystemSummaryBanner(
+                normalCount: normalCount,
+                warningCount: warningCount,
+                criticalCount: criticalCount,
+              ),
+              const SizedBox(height: 14),
+
+              // Kuyu özet kartları
+              ...devices.map(
+                (device) => Padding(
+                  padding: const EdgeInsets.only(bottom: 14),
+                  child: _WellSummaryCard(
+                    device: device,
+                    liveWindowDuration:
+                        liveService.mode == DataSourceMode.kuyuAkilFastApi
+                            ? null
+                            : liveService.windowDuration,
+                    isRunning: isRunning,
+                    onTap: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => DeviceDetailScreen(
+                            deviceId: device.id,
+                            liveService: liveService,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ],
           ),
           bottomNavigationBar: SafeArea(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
               child: Text(
-                'TEKNOFEST Tarım Teknolojileri • Canlı 60 sn Kayan Pencere & Durum İzleme',
+                'TEKNOFEST Tarım Teknolojileri • API/WebSocket, MQTT & Pompa Koruma',
                 textAlign: TextAlign.center,
                 style: theme.textTheme.labelSmall?.copyWith(
                   color: colorScheme.onSurfaceVariant,
@@ -122,6 +214,183 @@ class DashboardScreen extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _ConnectionBanner extends StatelessWidget {
+  const _ConnectionBanner({
+    required this.mode,
+    required this.status,
+    required this.message,
+    required this.onTap,
+  });
+
+  final DataSourceMode mode;
+  final ConnectionStateStatus status;
+  final String message;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+
+    final Color indicatorColor = switch (status) {
+      ConnectionStateStatus.connected =>
+        isDark ? const Color(0xFF4ADE80) : const Color(0xFF16A34A),
+      ConnectionStateStatus.connecting =>
+        isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706),
+      ConnectionStateStatus.disconnected => colorScheme.onSurfaceVariant,
+      ConnectionStateStatus.error => colorScheme.error,
+    };
+
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: indicatorColor.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: indicatorColor.withValues(alpha: 0.35)),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 8,
+              height: 8,
+              decoration: BoxDecoration(
+                color: indicatorColor,
+                shape: BoxShape.circle,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${mode.label} • ${status.label}',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: indicatorColor,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  Text(
+                    message,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              'Değiştir',
+              style: theme.textTheme.labelSmall?.copyWith(
+                color: colorScheme.primary,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _UrgentAlarmBanner extends StatelessWidget {
+  const _UrgentAlarmBanner({
+    required this.alarmWell,
+    required this.totalAlarmCount,
+    required this.onOpenAlarms,
+    required this.onStopPump,
+  });
+
+  final WellDevice alarmWell;
+  final int totalAlarmCount;
+  final VoidCallback onOpenAlarms;
+  final VoidCallback? onStopPump;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final accent = WellStatusStyle.colorFor(
+      alarmWell.overallStatus,
+      colorScheme,
+      theme.brightness,
+    );
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: accent.withValues(alpha: 0.55), width: 1.4),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.warning_amber_rounded,
+                color: accent,
+                size: 22,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Aktif Alarm: ${alarmWell.id} (${alarmWell.overallStatus.label})'
+                  '${totalAlarmCount > 1 ? ' +${totalAlarmCount - 1}' : ''}',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    color: accent,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            alarmWell.alarmReasonSummary,
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: colorScheme.onSurface,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              if (onStopPump != null) ...[
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: onStopPump,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: colorScheme.error,
+                      foregroundColor: colorScheme.onError,
+                    ),
+                    icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                    label: const Text('Pompayı Durdur'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+              ],
+              OutlinedButton.icon(
+                onPressed: onOpenAlarms,
+                icon: const Icon(Icons.notifications_active_outlined, size: 18),
+                label: const Text('Alarmlar'),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }
@@ -246,7 +515,7 @@ class _WellSummaryCard extends StatelessWidget {
   });
 
   final WellDevice device;
-  final Duration liveWindowDuration;
+  final Duration? liveWindowDuration;
   final bool isRunning;
   final VoidCallback onTap;
 
@@ -296,7 +565,7 @@ class _WellSummaryCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Üst satır: Cihaz kodu, durum rozeti, adı ve konumu
+              // Üst satır: Cihaz kodu, durum rozeti, pompa durumu, adı ve konumu
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -304,7 +573,10 @@ class _WellSummaryCard extends StatelessWidget {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Row(
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
                             Container(
                               padding: const EdgeInsets.symmetric(
@@ -324,8 +596,8 @@ class _WellSummaryCard extends StatelessWidget {
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 8),
                             StatusBadgeChip(status: device.overallStatus),
+                            _PumpStateBadge(pumpState: device.pumpState),
                           ],
                         ),
                         const SizedBox(height: 8),
@@ -346,7 +618,7 @@ class _WellSummaryCard extends StatelessWidget {
                             const SizedBox(width: 4),
                             Expanded(
                               child: Text(
-                                device.location,
+                                '${device.location} • Debi: ${device.latestFlowRate.toStringAsFixed(1)} L/dk',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: theme.textTheme.bodySmall?.copyWith(
@@ -373,15 +645,16 @@ class _WellSummaryCard extends StatelessWidget {
                   Expanded(
                     child: _CompactMetricBox(
                       label: 'Su Seviyesi',
-                      valueText: '${device.latestWaterLevel.toStringAsFixed(2)} m',
+                      valueText:
+                          '${device.latestWaterLevel.toStringAsFixed(2)} ${device.waterUnit}',
                       thresholdText:
-                          'Kritik < ${device.waterCriticalThreshold.toStringAsFixed(1)} m',
+                          'Kritik < ${device.waterCriticalThreshold.toStringAsFixed(1)} ${device.waterUnit}',
                       icon: Icons.water_drop_outlined,
                       lineColor: waterColor,
                       status: device.waterStatus,
                       points: device.liveWaterLevelData,
                       liveWindowDuration: liveWindowDuration,
-                      unit: 'm',
+                      unit: device.waterUnit,
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -430,6 +703,47 @@ class _WellSummaryCard extends StatelessWidget {
   }
 }
 
+class _PumpStateBadge extends StatelessWidget {
+  const _PumpStateBadge({required this.pumpState});
+
+  final PumpState pumpState;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isRunning = pumpState == PumpState.acik;
+    final fgColor = isRunning
+        ? theme.colorScheme.primary
+        : theme.colorScheme.onSurfaceVariant;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: fgColor.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            isRunning ? Icons.power_rounded : Icons.power_off_rounded,
+            size: 12,
+            color: fgColor,
+          ),
+          const SizedBox(width: 4),
+          Text(
+            'Pompa: ${pumpState.label}',
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: fgColor,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _CompactMetricBox extends StatelessWidget {
   const _CompactMetricBox({
     required this.label,
@@ -450,7 +764,7 @@ class _CompactMetricBox extends StatelessWidget {
   final Color lineColor;
   final WellStatus status;
   final List<SensorPoint> points;
-  final Duration liveWindowDuration;
+  final Duration? liveWindowDuration;
   final String unit;
 
   @override
@@ -505,8 +819,6 @@ class _CompactMetricBox extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 10),
-
-          // Ana panel için son 60 saniyeyi kayarak gösteren mini sparkline
           SizedBox(
             height: 48,
             child: TimeSeriesChart(
